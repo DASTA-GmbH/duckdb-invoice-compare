@@ -1,0 +1,4 @@
+/build/
+/duckdb
+/extension-ci-tools
+/.cache/

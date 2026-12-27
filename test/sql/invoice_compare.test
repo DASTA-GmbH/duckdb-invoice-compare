@@ -1,0 +1,164 @@
+# name: test/sql/invoice_compare.test
+# description: Match revisions without double counting or rounding away differences
+# group: [invoice_compare]
+
+require invoice_compare
+
+statement ok
+CREATE TABLE old_lines AS
+SELECT * FROM (VALUES
+    ('demo','10','EUR','C62',12,5,1,60),
+    ('demo','20','EUR','C62',8,5,1,40)
+) t(invoice_id,line_id,currency,unit_code,quantity,unit_price,price_base,net_amount);
+
+statement ok
+CREATE TABLE new_lines AS
+SELECT * REPLACE (20-quantity AS quantity, 100-net_amount AS net_amount) FROM old_lines ORDER BY line_id DESC;
+
+query T
+SELECT DISTINCT invoice_status FROM invoice_compare('old_lines','new_lines');
+----
+offsetting
+
+statement ok
+UPDATE new_lines SET quantity = IF(line_id='10',11,9), net_amount = IF(line_id='10',55,45);
+
+query TTIIIIT
+SELECT line_id, line_status, old_line.quantity::INT, new_line.quantity::INT,
+       net_delta::INT, invoice_net_delta::INT, invoice_status
+FROM invoice_compare('old_lines','new_lines') ORDER BY line_id;
+----
+10	changed	12	11	-5	0	offsetting
+20	changed	8	9	5	0	offsetting
+
+statement ok
+CREATE VIEW reordered AS SELECT * FROM old_lines ORDER BY line_id DESC;
+
+query TI
+SELECT invoice_status, count(*) FROM invoice_compare('old_lines','reordered') GROUP BY 1;
+----
+same	2
+
+statement ok
+INSERT INTO new_lines SELECT * FROM new_lines WHERE line_id='10';
+
+query TTIIITT
+SELECT line_id,line_status,old_count,new_count,net_delta::INT,
+       invoice_net_delta::VARCHAR,invoice_status
+FROM invoice_compare('old_lines','new_lines') ORDER BY line_id;
+----
+10	duplicate_id	1	2	NULL	NULL	incomplete
+20	changed	1	1	5	NULL	incomplete
+
+statement ok
+CREATE TABLE batch AS SELECT * FROM (VALUES
+    ('A','01','EUR','C62','2','5','1','10.00'),
+    ('B','1','EUR','C62','2','5','1','10.00'),
+    ('C','1','EUR','C62','2','5','1','10.00'),
+    ('D','1','EUR','C62','2','5','1','10.00'),
+    ('E','1','EUR','C62','2','5','1','10.00'),
+    ('F','1','EUR','C62','2','5','1','10.00'),
+    ('G','1','EUR','C62','2','5','1','10.00'),
+    ('H','1','EUR','C62','2','5','1','10.00'),
+    ('I','1','EUR','C62','2','5','1','10.00'),
+    ('J','1','EUR','C62','2','5','1','10.00'),
+    ('K','1','EUR','C62','2','5','1','10.00')
+) t(invoice_id,line_id,currency,unit_code,quantity,unit_price,price_base,net_amount);
+
+statement ok
+CREATE TABLE changes AS SELECT * REPLACE (
+    CASE invoice_id WHEN 'A' THEN '1' WHEN 'G' THEN NULL ELSE line_id END AS line_id,
+    IF(invoice_id='B','USD',currency) AS currency,
+    IF(invoice_id='C','BOX',unit_code) AS unit_code,
+    CASE invoice_id WHEN 'D' THEN '10' WHEN 'E' THEN '0' ELSE price_base END AS price_base,
+    CASE invoice_id WHEN 'F' THEN '10.001' WHEN 'H' THEN '10.01' WHEN 'J' THEN '10.0000' ELSE net_amount END AS net_amount,
+    CASE invoice_id WHEN 'I' THEN NULL WHEN 'K' THEN '2.0000001' ELSE quantity END AS quantity
+) FROM batch;
+
+query TTTT
+SELECT invoice_id,line_id,line_status,invoice_status
+FROM invoice_compare('batch','changes') ORDER BY invoice_id,line_id NULLS LAST;
+----
+A	01	removed	offsetting
+A	1	added	offsetting
+B	1	mixed_currency	incomplete
+C	1	unit_changed	same_net_changed_lines
+D	1	changed	same_net_changed_lines
+E	1	invalid_value	incomplete
+F	1	invalid_value	incomplete
+G	1	removed	incomplete
+G	NULL	missing_id	incomplete
+H	1	changed	net_changed
+I	1	invalid_value	incomplete
+J	1	same	same
+K	1	invalid_value	incomplete
+
+query T
+SELECT invoice_net_delta::VARCHAR FROM invoice_compare('batch','changes') WHERE invoice_id='H';
+----
+0.01
+
+statement ok
+CREATE VIEW no_lines AS SELECT * FROM batch WHERE false;
+
+query I
+SELECT count(*) FROM invoice_compare('no_lines','no_lines');
+----
+0
+
+query TII
+SELECT line_status,count(*),sum(net_delta)::INT FROM invoice_compare('no_lines','batch') GROUP BY 1;
+----
+added	11	110
+
+statement ok
+UPDATE changes SET invoice_id = NULL WHERE invoice_id='A';
+
+statement error
+SELECT * FROM invoice_compare('batch','changes');
+----
+invoice_compare requires a nonblank invoice_id
+
+statement ok
+CREATE VIEW large_credit AS SELECT 'N' invoice_id, '1' line_id, 'USD' currency,
+'EA' unit_code, -1 quantity, 1 unit_price, 1 price_base, '-9999999999999999.99' net_amount;
+
+statement ok
+CREATE VIEW large_debit AS SELECT * REPLACE ('9999999999999999.99' AS net_amount, 1 AS quantity) FROM large_credit;
+
+query T
+SELECT net_delta::VARCHAR FROM invoice_compare('large_credit','large_debit');
+----
+19999999999999999.98
+
+statement ok
+CREATE VIEW tabs AS SELECT * REPLACE (chr(9) AS line_id) FROM large_credit;
+
+query TT
+SELECT line_status, invoice_status FROM invoice_compare('tabs','tabs');
+----
+missing_id	incomplete
+
+statement ok
+CREATE VIEW blank_lines AS SELECT * REPLACE (chr(160) AS line_id) FROM large_credit;
+
+query TT
+SELECT line_status, invoice_status FROM invoice_compare('large_credit','blank_lines') WHERE line_id IS NULL;
+----
+missing_id	incomplete
+
+statement ok
+CREATE VIEW blank_units AS SELECT * REPLACE (chr(8195) AS unit_code) FROM large_credit;
+
+query TT
+SELECT line_status, invoice_status FROM invoice_compare('large_credit','blank_units');
+----
+invalid_value	incomplete
+
+statement ok
+CREATE VIEW blank_docs AS SELECT * REPLACE (chr(8239) AS invoice_id) FROM large_credit;
+
+statement error
+SELECT * FROM invoice_compare('large_credit','blank_docs');
+----
+invoice_compare requires a nonblank invoice_id
